@@ -89,6 +89,7 @@ MAX_CHARS = 200_000_000
 DEFAULT_USER_NAME = "default"
 MAX_USER_NAME_LEN = 40
 MAX_TABS_PER_USER = 50
+MAX_TAB_TITLE_LEN = 80
 
 # Limits (pasted images)
 MAX_IMAGE_BYTES = 25_000_000           # 25 MB per pasted image
@@ -212,6 +213,13 @@ def _make_default_tab(tab_index: int = 1, text: str = "") -> Dict[str, Any]:
     }
 
 
+def _normalize_tab_title(title: Any, fallback: str) -> str:
+    if not isinstance(title, str):
+        return fallback
+    cleaned = " ".join(title.replace("\r", " ").replace("\n", " ").split()).strip()
+    return (cleaned[:MAX_TAB_TITLE_LEN] if cleaned else fallback)
+
+
 def _normalize_tabs(raw_tabs: Any, fallback_text: str = "") -> List[Dict[str, Any]]:
     tabs: List[Dict[str, Any]] = []
     if isinstance(raw_tabs, list):
@@ -224,10 +232,7 @@ def _normalize_tabs(raw_tabs: Any, fallback_text: str = "") -> List[Dict[str, An
             ts = item.get("ts", int(time.time()))
             if not isinstance(tab_id, str) or not tab_id:
                 tab_id = _make_default_tab(idx)["id"]
-            if not isinstance(title, str) or not title.strip():
-                title = f"Tab {idx}"
-            else:
-                title = title.strip()[:80]
+            title = _normalize_tab_title(title, f"Tab {idx}")
             if not isinstance(text, str):
                 text = ""
             if not isinstance(ts, int):
@@ -381,7 +386,7 @@ class Board:
             out.append(
                 {
                     "id": str(tab.get("id", "")),
-                    "title": str(tab.get("title", "Tab"))[:80],
+                    "title": _normalize_tab_title(tab.get("title"), "Tab"),
                     "text": str(tab.get("text", ""))[:MAX_CHARS],
                     "ts": int(tab.get("ts", 0)),
                 }
@@ -1023,6 +1028,7 @@ def _board_html(key: str) -> str:
           <button class="secondary" onclick="downloadText()">Download text</button>
           <button class="secondary" onclick="downloadJSON()">Export JSON</button>
           <button onclick="createTab()">New text tab</button>
+          <button class="secondary" onclick="renameCurrentTab()">Rename tab</button>
           <button class="secondary" onclick="deleteCurrentTab()">Delete current tab</button>
         </div>
         <div class="userBox">
@@ -1454,6 +1460,19 @@ def _board_html(key: str) -> str:
   function createTab() {{
     if (!ws || ws.readyState !== 1) return;
     ws.send(JSON.stringify({{type:"create_text_tab", user: currentUser}}));
+  }}
+
+  function renameCurrentTab() {{
+    if (!ws || ws.readyState !== 1 || !activeTabId) return;
+    const activeTab = getActiveTab();
+    const nextTitle = window.prompt("Rename tab", activeTab && activeTab.title ? activeTab.title : "");
+    if (nextTitle === null) return;
+    ws.send(JSON.stringify({{
+      type:"rename_text_tab",
+      user: currentUser,
+      tab_id: activeTabId,
+      title: nextTitle
+    }}));
   }}
 
   function deleteCurrentTab() {{
@@ -1937,6 +1956,36 @@ async def ws_endpoint(ws: WebSocket):
                         "rev": board.rev,
                         "tabs": board.public_tabs_for_user(user),
                         "active_tab_id": next_tab_id,
+                    }
+
+                await broadcast_to_board(board, payload, target_user=user)
+
+            elif msg_type == "rename_text_tab":
+                req_user = _normalize_user_name(data.get("user"))
+                if req_user != user:
+                    await ws.send_text(json.dumps({"type": "info", "message": "User mismatch. Refresh the page."}, ensure_ascii=False))
+                    continue
+                tab_id = data.get("tab_id")
+                title = data.get("title")
+                if not isinstance(tab_id, str) or not tab_id:
+                    continue
+
+                async with board.lock:
+                    tabs = board.tabs_for_user(user)
+                    tab = next((it for it in tabs if it.get("id") == tab_id), None)
+                    if not isinstance(tab, dict):
+                        await ws.send_text(json.dumps({"type": "info", "message": "Tab not found."}, ensure_ascii=False))
+                        continue
+                    fallback = str(tab.get("title", "Tab")) or "Tab"
+                    tab["title"] = _normalize_tab_title(title, fallback)
+                    tab["ts"] = int(time.time())
+                    board.rev += 1
+                    board.save_to_disk()
+                    payload = {
+                        "type": "tabs_broadcast",
+                        "rev": board.rev,
+                        "tabs": board.public_tabs_for_user(user),
+                        "active_tab_id": tab_id,
                     }
 
                 await broadcast_to_board(board, payload, target_user=user)
